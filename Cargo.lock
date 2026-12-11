@@ -108,12 +108,14 @@ dependencies = [
  "parking_lot",
  "rand_core",
  "ring",
+ "serde_json",
  "socket2",
  "thiserror",
  "tracing",
  "tracing-subscriber",
  "untrusted",
  "wolfssl-wolfcrypt",
+ "zeroize",
 ]
 
 [[package]]

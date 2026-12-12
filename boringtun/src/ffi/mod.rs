@@ -7,7 +7,7 @@
 
 //! C bindings for the BoringTun library
 use super::noise::{Tunn, TunnResult};
-use crate::x25519;
+use crate::p256;
 use base64::{decode, encode};
 use hex::encode as encode_hex;
 use libc::{raise, SIGSEGV};
@@ -90,28 +90,61 @@ impl<'a> From<TunnResult<'a>> for wireguard_result {
     }
 }
 
+/// A public or private key as the C FFI sees it.
+///
+/// A PRIVATE key as the C FFI sees it, 32 bytes.
+///
+/// The names in this module are the exported C symbols and are kept, but they
+/// no longer mean Curve25519: this fork's key exchange is P-256. A private key
+/// is still a 32-byte scalar, so this type is unchanged.
 #[repr(C)]
 pub struct x25519_key {
-    pub key: [u8; 32],
+    pub key: [u8; crate::noise::handshake::PRIVATE_KEY_LEN],
 }
 
-/// Generates a new x25519 secret key.
+/// A PUBLIC key as the C FFI sees it, 65 bytes.
+///
+/// Separate from x25519_key because a P-256 public key is an uncompressed
+/// point and does not fit a private key's 32 bytes. One struct for both is
+/// what made --all-features fail to compile (WOLFGUARD-AGILITY-6ytx.32), and
+/// it could not have worked at runtime either: the public key would have been
+/// truncated to its first 32 bytes.
+///
+/// This changes the C ABI of x25519_public_key and adds a stringify entry
+/// point for public keys. Any C consumer has to be rebuilt, which was already
+/// true the moment the fork changed curve.
+#[repr(C)]
+pub struct wg_public_key {
+    pub key: [u8; crate::noise::handshake::PUBLIC_KEY_LEN],
+}
+
+/// Generates a new secret key.
 #[no_mangle]
 pub extern "C" fn x25519_secret_key() -> x25519_key {
     x25519_key {
-        key: x25519::dh_generate(),
+        key: p256::dh_generate(),
     }
 }
 
-/// Computes a public x25519 key from a secret key.
+/// Computes a public key from a secret key.
 #[no_mangle]
-pub extern "C" fn x25519_public_key(private_key: x25519_key) -> x25519_key {
-    x25519_key {
-        key: x25519::dh_make_pub(&private_key.key),
-    }
+pub extern "C" fn x25519_public_key(private_key: x25519_key) -> wg_public_key {
+    /* The C struct is a fixed 65 bytes and stays that way: changing it would
+     * break the ABI for every caller. An FFI-configured device is a P-256
+     * device, so the key this derives is exactly that long, and the copy
+     * asserts it rather than silently truncating a shorter one. */
+    let derived = p256::dh_make_pub(&private_key.key);
+    let mut key = [0u8; crate::noise::handshake::PUBLIC_KEY_LEN];
+    assert_eq!(
+        derived.len(),
+        key.len(),
+        "the ffi public key struct is sized for P-256"
+    );
+    key.copy_from_slice(derived.as_bytes());
+    wg_public_key { key }
 }
 
-/// Returns the base64 encoding of a key as a UTF8 C-string.
+/// Returns the base64 encoding of a PRIVATE key as a UTF8 C-string.
 ///
 /// The memory has to be freed by calling `x25519_key_to_str_free`
 #[no_mangle]
@@ -120,11 +153,29 @@ pub extern "C" fn x25519_key_to_base64(key: x25519_key) -> *const c_char {
     CString::into_raw(CString::new(encoded_key).unwrap())
 }
 
-/// Returns the hex encoding of a key as a UTF8 C-string.
+/// Returns the base64 encoding of a PUBLIC key as a UTF8 C-string.
+///
+/// The memory has to be freed by calling `x25519_key_to_str_free`
+#[no_mangle]
+pub extern "C" fn wg_public_key_to_base64(key: wg_public_key) -> *const c_char {
+    let encoded_key = encode(key.key);
+    CString::into_raw(CString::new(encoded_key).unwrap())
+}
+
+/// Returns the hex encoding of a PRIVATE key as a UTF8 C-string.
 ///
 /// The memory has to be freed by calling `x25519_key_to_str_free`
 #[no_mangle]
 pub extern "C" fn x25519_key_to_hex(key: x25519_key) -> *const c_char {
+    let encoded_key = encode_hex(key.key);
+    CString::into_raw(CString::new(encoded_key).unwrap())
+}
+
+/// Returns the hex encoding of a PUBLIC key as a UTF8 C-string.
+///
+/// The memory has to be freed by calling `x25519_key_to_str_free`
+#[no_mangle]
+pub extern "C" fn wg_public_key_to_hex(key: wg_public_key) -> *const c_char {
     let encoded_key = encode_hex(key.key);
     CString::into_raw(CString::new(encoded_key).unwrap())
 }
@@ -290,14 +341,23 @@ pub unsafe extern "C" fn new_tunnel(
         Some(keep_alive)
     };
 
-    let tunnel = Box::new(Mutex::new(Tunn::new(
+    /* Tunn::new can now fail, because the key exchange is the suite's and a
+     * key it cannot use is an error rather than a panic. The FFI has no error
+     * channel here, so a null pointer is the refusal, which is what every
+     * other failure in this function already returns. */
+    let tunn = match Tunn::new(
+        &crate::noise::suite::LEGACY,
         private_key,
         public_key,
         preshared_key,
         keep_alive,
         index,
         None,
-    )));
+    ) {
+        Ok(t) => t,
+        Err(_) => return ptr::null_mut(),
+    };
+    let tunnel = Box::new(Mutex::new(tunn));
 
     PANIC_HOOK.call_once(|| {
         // FFI won't properly unwind on panic, but it will if we cause a segmentation fault

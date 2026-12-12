@@ -14,6 +14,7 @@ use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::Ordering;
 use crate::noise::handshake;
+use crate::noise::publickey::PublicKey;
 
 const SOCK_DIR: &str = "/var/run/wireguard/";
 
@@ -156,6 +157,15 @@ impl Device {
 #[allow(unused_must_use)]
 fn api_get(writer: &mut BufWriter<&UnixStream>, d: &Device) -> i32 {
     // get command requires an empty line, but there is no reason to be religious about it
+    /* Reported BEFORE the identity and the peers, which is the order it has
+     * to be SET in: the curve is known before the key is derived under it. A
+     * configuration read back and re-applied therefore works. */
+    writeln!(
+        writer,
+        "local_suite={}",
+        String::from_utf8_lossy(d.local_suite().name())
+    );
+
     if let Some(ref k) = d.key_pair {
         writeln!(writer, "own_public_key={}", encode_hex(&k.1));
     }
@@ -174,6 +184,14 @@ fn api_get(writer: &mut BufWriter<&UnixStream>, d: &Device) -> i32 {
 
         if let Some(ref key) = p.preshared_key() {
             writeln!(writer, "preshared_key={}", encode_hex(key));
+        }
+        {
+            /* The suite is reported for every peer rather than only a pinned
+             * one, because a peer here always has a resolved suite: this
+             * device holds no notion of "the device's suite" to fall back to
+             * the way the Go implementation does. */
+            let name = p.tunnel.suite().name();
+            writeln!(writer, "suite={}", String::from_utf8_lossy(name));
         }
 
         if let Some(keepalive) = p.persistent_keepalive() {
@@ -225,9 +243,33 @@ fn api_set(reader: &mut BufReader<&UnixStream>, d: &mut LockReadGuard<Device>) -
                     match key {
                         "private_key" => match val.parse::<PrivateKeyBytes>() {
                             Ok(key_bytes) => {
-                                device.set_key(key_bytes.0)
+                                /* A key the device's own suite cannot use is a
+                                 * configuration error, reported rather than
+                                 * asserted. */
+                                if device.set_key(key_bytes.0).is_err() {
+                                    return EINVAL;
+                                }
                             }
                             Err(_) => return EINVAL,
+                        },
+                        /* The suite this device's own static identity is on.
+                         *
+                         * It MUST come before private_key, because the key
+                         * exchange is identity: the curve has to be known
+                         * before the public key is derived from the private
+                         * one. Setting it after would derive the identity
+                         * under the previous suite and then silently disagree
+                         * with every peer. Refused rather than reordered,
+                         * because a configuration that depends on line order
+                         * should say so. */
+                        "local_suite" => match crate::noise::suite::by_name(val.as_bytes()) {
+                            Some(s) => {
+                                if device.has_identity() {
+                                    return EINVAL;
+                                }
+                                device.set_local_suite(s);
+                            }
+                            None => return EINVAL,
                         },
                         "listen_port" => match val.parse::<u16>() {
                             Ok(port) => match device.open_listen_socket(port) {
@@ -279,7 +321,7 @@ fn api_set(reader: &mut BufReader<&UnixStream>, d: &mut LockReadGuard<Device>) -
 fn api_set_peer(
     reader: &mut BufReader<&UnixStream>,
     d: &mut Device,
-    pub_key: [u8; handshake::PUBLIC_KEY_LEN],
+    pub_key: PublicKey,
 ) -> i32 {
     let mut cmd = String::new();
 
@@ -289,11 +331,18 @@ fn api_set_peer(
     let mut keepalive = None;
     let mut public_key = pub_key;
     let mut preshared_key = None;
+    /* An unpinned peer follows the DEVICE's own suite, which is how every peer
+     * behaves until an orchestrator moves it.
+     *
+     * This was the deployed suite as a constant, which is the same thing on a
+     * P-256 device and wrong on any other: the key exchange is identity, so a
+     * peer left on a suite naming another curve could never be spoken to. */
+    let mut suite: &'static crate::noise::Suite = d.local_suite();
     let mut allowed_ips: Vec<AllowedIP> = vec![];
     while reader.read_line(&mut cmd).is_ok() {
         cmd.pop(); // remove newline if any
         if cmd.is_empty() {
-            d.update_peer(
+            if d.update_peer(
                 public_key,
                 remove,
                 replace_ips,
@@ -301,7 +350,12 @@ fn api_set_peer(
                 allowed_ips.as_slice(),
                 keepalive,
                 preshared_key,
-            );
+                suite,
+            )
+            .is_err()
+            {
+                return EINVAL;
+            }
             allowed_ips.clear(); //clear the vector content after update
             return 0; // Done
         }
@@ -320,6 +374,13 @@ fn api_set_peer(
                 "preshared_key" => match val.parse::<PrivateKeyBytes>() {
                     Ok(key_bytes) => preshared_key = Some(key_bytes.0),
                     Err(_) => return EINVAL,
+                },
+                /* The suite this peer initiates with, by handshake name. A
+                 * name this build does not serve is refused here rather than
+                 * failing later as an unreachable peer. */
+                "suite" => match crate::noise::suite::by_name(val.as_bytes()) {
+                    Some(s) => suite = s,
+                    None => return EINVAL,
                 },
                 "endpoint" => match val.parse::<SocketAddr>() {
                     Ok(addr) => endpoint = Some(addr),
@@ -340,7 +401,7 @@ fn api_set_peer(
                 },
                 "public_key" => {
                     // Indicates a new peer section. Commit changes for current peer, and continue to next peer
-                    d.update_peer(
+                    if d.update_peer(
                         public_key,
                         remove,
                         replace_ips,
@@ -348,10 +409,15 @@ fn api_set_peer(
                         allowed_ips.as_slice(),
                         keepalive,
                         preshared_key,
-                    );
+                        suite,
+                    )
+                    .is_err()
+                    {
+                        return EINVAL;
+                    }
                     allowed_ips.clear(); //clear the vector content after update
                     match val.parse::<PublicKeyBytes>() {
-                        Ok(key_bytes) => public_key = key_bytes.0.into(),
+                        Ok(key_bytes) => public_key = key_bytes.0,
                         Err(_) => return EINVAL,
                     }
                 }

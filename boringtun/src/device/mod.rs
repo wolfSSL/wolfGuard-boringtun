@@ -38,8 +38,9 @@ use std::thread::JoinHandle;
 use crate::noise::errors::WireGuardError;
 use crate::noise::handshake::{self, parse_handshake_anon};
 use crate::noise::rate_limiter::RateLimiter;
-use crate::noise::{Packet, Tunn, TunnResult};
-use crate::x25519;
+use crate::noise::publickey::PublicKey;
+use crate::noise::{Packet, Tunn, TunnResult, HANDSHAKE_RESP};
+use crate::p256;
 use allowed_ips::AllowedIps;
 use parking_lot::Mutex;
 use peer::{AllowedIP, Peer};
@@ -49,6 +50,21 @@ use socket2::{Domain, Protocol, Type};
 use tun::TunSocket;
 
 use dev_lock::{Lock, LockReadGuard};
+
+/// Requesting the `fips` feature against a wolfSSL that is not a FIPS build
+/// used to fail with a bare "cannot find `fips` in `wolfssl_wolfcrypt`",
+/// because the wrapper gates its fips module on cfg(fips) from its own build
+/// script. Say what is actually wrong instead.
+#[cfg(all(feature = "fips", not(wolfssl_fips)))]
+const _: () = {
+    compile_error!(
+        "the `fips` feature needs a FIPS build of wolfSSL: wolfssl-wolfcrypt \
+         gates its `fips` module on cfg(fips), which its build script sets \
+         only when the library defines HAVE_FIPS. Build against a FIPS \
+         wolfSSL, or set WOLFSSL_INCLUDE_DIR to the matching headers, or drop \
+         the feature."
+    );
+};
 
 const HANDSHAKE_RATE_LIMIT: u64 = 100; // The number of handshakes per second we can tolerate before using cookies
 
@@ -130,7 +146,18 @@ impl Default for DeviceConfig {
 }
 
 pub struct Device {
-    key_pair: Option<([u8; handshake::PRIVATE_KEY_LEN], [u8; handshake::PUBLIC_KEY_LEN])>,
+    key_pair: Option<([u8; handshake::PRIVATE_KEY_LEN], PublicKey)>,
+    /// The suite this device's own static identity is on.
+    ///
+    /// The key exchange is identity: a device has one static key pair and
+    /// every suite it serves is on that key's curve. So the curve has to be
+    /// known before the key is derived, and it cannot be a constant, or the
+    /// same binary could not be both an X25519 device and a P-256 one.
+    ///
+    /// Defaults to the deployed suite, which is what every device in the field
+    /// is. Nothing sets it yet; the UAPI key for it belongs with the stock
+    /// suite that needs it.
+    local_suite: &'static crate::noise::Suite,
     queue: Arc<EventPoll<Handler>>,
 
     listen_port: u16,
@@ -143,7 +170,7 @@ pub struct Device {
     yield_notice: Option<EventRef>,
     exit_notice: Option<EventRef>,
 
-    peers: HashMap<[u8; handshake::PUBLIC_KEY_LEN], Arc<Mutex<Peer>>>,
+    peers: HashMap<PublicKey, Arc<Mutex<Peer>>>,
     peers_by_ip: AllowedIps<Arc<Mutex<Peer>>>,
     peers_by_idx: HashMap<u32, Arc<Mutex<Peer>>>,
     next_index: IndexLfsr,
@@ -168,7 +195,7 @@ struct ThreadData {
 
 impl DeviceHandle {
     pub fn new(name: &str, config: DeviceConfig) -> Result<DeviceHandle, Error> {
-        #[cfg(feature = "fips")]
+        #[cfg(all(feature = "fips", wolfssl_fips))]
         {
             wolfssl_wolfcrypt::fips::set_private_key_read_enable(1);
             /* Force RNG to set SetSeed callback before it is used internally. */
@@ -210,7 +237,7 @@ impl DeviceHandle {
     }
 
     fn event_loop(_i: usize, device: &Lock<Device>) {
-        #[cfg(feature = "fips")]
+        #[cfg(all(feature = "fips", wolfssl_fips))]
         {
             wolfssl_wolfcrypt::fips::set_private_key_read_enable(1);
             /* Force RNG to set SetSeed callback before it is used internally. */
@@ -298,7 +325,7 @@ impl Device {
         self.next_index.next()
     }
 
-    fn remove_peer(&mut self, pub_key: &[u8]) {
+    fn remove_peer(&mut self, pub_key: &PublicKey) {
         if let Some(peer) = self.peers.remove(pub_key) {
             // Found a peer to remove, now purge all references to it:
             {
@@ -316,17 +343,19 @@ impl Device {
     #[allow(clippy::too_many_arguments)]
     fn update_peer(
         &mut self,
-        pub_key: [u8; handshake::PUBLIC_KEY_LEN],
+        pub_key: PublicKey,
         remove: bool,
         _replace_ips: bool,
         endpoint: Option<SocketAddr>,
         allowed_ips: &[AllowedIP],
         keepalive: Option<u16>,
         preshared_key: Option<[u8; handshake::SHARED_SECRET_KEY_LEN]>,
-    ) {
+        suite: &'static crate::noise::Suite,
+    ) -> Result<(), WireGuardError> {
         if remove {
             // Completely remove a peer
-            return self.remove_peer(&pub_key);
+            self.remove_peer(&pub_key);
+            return Ok(());
         }
 
         // Update an existing peer
@@ -342,13 +371,14 @@ impl Device {
             .expect("Private key must be set first");
 
         let tunn = Tunn::new(
+            suite,
             device_key_pair.0,
             pub_key,
             preshared_key,
             keepalive,
             next_index,
             None,
-        );
+        )?;
 
         let peer = Peer::new(tunn, next_index, endpoint, allowed_ips, preshared_key);
 
@@ -362,6 +392,7 @@ impl Device {
         }
 
         tracing::info!("Peer added");
+        Ok(())
     }
 
     pub fn new(name: &str, config: DeviceConfig) -> Result<Device, Error> {
@@ -384,6 +415,7 @@ impl Device {
             yield_notice: Default::default(),
             fwmark: Default::default(),
             key_pair: Default::default(),
+            local_suite: &crate::noise::suite::LEGACY,
             listen_port: Default::default(),
             next_index: Default::default(),
             peers: Default::default(),
@@ -465,13 +497,40 @@ impl Device {
         Ok(())
     }
 
-    fn set_key(&mut self, private_key: [u8; handshake::PRIVATE_KEY_LEN]) {
-        let public_key = x25519::dh_make_pub(&private_key);
+    /// The suite this device's own identity is on.
+    pub(crate) fn local_suite(&self) -> &'static crate::noise::Suite {
+        self.local_suite
+    }
+
+    /// Is a static identity already installed?
+    ///
+    /// The local suite cannot change under one: its curve is what the identity
+    /// IS, so changing it would leave a key that no suite on the device can
+    /// use.
+    fn has_identity(&self) -> bool {
+        self.key_pair.is_some()
+    }
+
+    /// The suite this device's own identity is on.
+    ///
+    /// Only meaningful before a private key is set, which is why the UAPI
+    /// refuses it afterwards.
+    fn set_local_suite(&mut self, suite: &'static crate::noise::Suite) {
+        self.local_suite = suite;
+    }
+
+    fn set_key(
+        &mut self,
+        private_key: [u8; handshake::PRIVATE_KEY_LEN],
+    ) -> Result<(), WireGuardError> {
+        /* Under the device's own suite's key exchange, not a hardcoded curve.
+         * This called a function named x25519 that computed P-256. */
+        let public_key = (self.local_suite.dh().public)(&private_key)?;
         let key_pair = Some((private_key, public_key));
 
         // If the public keys are the same, then the private keys are the same.
         if Some(&public_key) == self.key_pair.as_ref().map(|p| &p.1) {
-            return;
+            return Ok(());
         }
 
         let rate_limiter = Arc::new(RateLimiter::new(&public_key, HANDSHAKE_RATE_LIMIT));
@@ -481,11 +540,12 @@ impl Device {
                 private_key,
                 public_key,
                 Some(Arc::clone(&rate_limiter)),
-            )
+            )?
         }
 
         self.key_pair = key_pair;
         self.rate_limiter = Some(rate_limiter);
+        Ok(())
     }
 
     #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
@@ -621,11 +681,44 @@ impl Device {
                     unsafe { &mut *(&mut t.src_buf[..] as *mut [u8] as *mut [MaybeUninit<u8>]) };
                 while let Ok((packet_len, addr)) = udp.recv_from(src_buf) {
                     let packet = &t.src_buf[..packet_len];
+
+                    /* A response's suite comes from the handshake it answers,
+                     * not from its length.
+                     *
+                     * Type, sender and receiver sit at offsets 0, 4 and 8 under
+                     * every suite, so the index is readable before the framing
+                     * is known. That is what lets this be told rather than
+                     * guessed, and it is the same resolution the kernel does.
+                     *
+                     * It happens before the rate limiter because mac1's own
+                     * length is a property of the suite, so there is nothing to
+                     * verify until the suite is known. Reordering costs nothing
+                     * as DoS protection: a hashmap probe is cheaper than a MAC,
+                     * and an unknown index is rejected without either.
+                     *
+                     * The peer is locked only to read the suite and released
+                     * at once. The lock is taken again further down, which is
+                     * sequential rather than nested, and a handshake's suite
+                     * does not change under it. */
+                    let response_suite = if packet.len() >= 12
+                        && u32::from_le_bytes([packet[0], packet[1], packet[2], packet[3]])
+                            == HANDSHAKE_RESP
+                    {
+                        let receiver =
+                            u32::from_le_bytes([packet[8], packet[9], packet[10], packet[11]]);
+                        d.peers_by_idx
+                            .get(&(receiver >> 8))
+                            .map(|p| p.lock().tunnel.handshake_suite())
+                    } else {
+                        None
+                    };
+
                     // The rate limiter initially checks mac1 and mac2, and optionally asks to send a cookie
                     let parsed_packet = match rate_limiter.verify_packet(
                         Some(addr.as_socket().unwrap().ip()),
                         packet,
                         &mut t.dst_buf,
+                        response_suite,
                     ) {
                         Ok(packet) => packet,
                         Err(TunnResult::WriteToNetwork(cookie)) => {
@@ -637,7 +730,10 @@ impl Device {
 
                     let peer = match &parsed_packet {
                         Packet::HandshakeInit(p) => {
-                            parse_handshake_anon(private_key, public_key, p)
+                            /* The suite came out of the packet's own length,
+                             * before any peer was known, which is the only
+                             * thing available at this point. */
+                            parse_handshake_anon(p.suite, private_key, public_key, p)
                                 .ok()
                                 .and_then(|hh| {
                                     d.peers.get(&hh.peer_static_public)
